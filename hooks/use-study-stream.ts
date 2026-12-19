@@ -79,8 +79,13 @@ export function useStudyStream(conversationId: string | null): UseStudyStream {
       try {
         const conv = await getConversation(conversationId);
         if (!cancelled) setTurns(turnsFromHistory(conv.turns));
-      } catch {
-        if (!cancelled) setTurns([]);
+      } catch (e) {
+        if (!cancelled) {
+          setTurns([]);
+          setLastError(
+            `Could not load conversation: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
       }
     })();
     return () => {

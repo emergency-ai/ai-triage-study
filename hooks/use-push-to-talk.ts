@@ -82,12 +82,12 @@ export function usePushToTalk({
   const requestPermission = useCallback(async () => {
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await getMicStream();
       for (const t of stream.getTracks()) t.stop();
       setPermission("granted");
     } catch (e) {
-      setPermission("denied");
-      setError(e instanceof Error ? e.message : String(e));
+      if (isPermissionError(e)) setPermission("denied");
+      setError(describeMicError(e));
     }
   }, []);
 
@@ -137,12 +137,14 @@ export function usePushToTalk({
     pendingStopRef.current = false;
     setError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await getMicStream();
       streamRef.current = stream;
       setPermission("granted");
 
-      // AWS Transcribe Streaming recommends 16 kHz PCM input.
-      const ctx = new AudioContext({ sampleRate: 16_000 });
+      // Capture at the device's native rate: forcing AudioContext({ sampleRate })
+      // breaks createMediaStreamSource in Firefox/Safari. finishCapture()
+      // downsamples to the 16 kHz PCM that AWS Transcribe expects.
+      const ctx = new AudioContext();
       audioCtxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
 
@@ -193,8 +195,8 @@ export function usePushToTalk({
     } catch (e) {
       startingRef.current = false;
       pendingStopRef.current = false;
-      setPermission((p) => (p === "granted" ? p : "denied"));
-      setError(e instanceof Error ? e.message : String(e));
+      if (isPermissionError(e)) setPermission("denied");
+      setError(describeMicError(e));
       releaseStream();
       setIsRecording(false);
     }
@@ -276,6 +278,45 @@ export function usePushToTalk({
   useEffect(() => () => releaseStream(), [releaseStream]);
 
   return { isRecording, permission, error, level, requestPermission };
+}
+
+async function getMicStream(): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error("Microphone access requires HTTPS and a browser that supports getUserMedia.");
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    // Some browsers (notably Safari) report OverconstrainedError for a stale
+    // default device; retry once with an explicit available input device.
+    const name = e instanceof DOMException ? e.name : "";
+    if (name !== "OverconstrainedError" && name !== "NotFoundError") throw e;
+    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const input = devices.find((d) => d.kind === "audioinput" && d.deviceId);
+    if (!input) throw e;
+    return navigator.mediaDevices.getUserMedia({ audio: { deviceId: input.deviceId } });
+  }
+}
+
+function isPermissionError(e: unknown): boolean {
+  return e instanceof DOMException && (e.name === "NotAllowedError" || e.name === "SecurityError");
+}
+
+function describeMicError(e: unknown): string {
+  const name = e instanceof DOMException ? e.name : "";
+  switch (name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "Microphone permission was blocked. Allow it in the browser's site settings (and in System Settings → Privacy & Security → Microphone), then reload.";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "No usable microphone was found. Connect or select a microphone (check System Settings → Sound → Input), then try again.";
+    case "NotReadableError":
+    case "AbortError":
+      return "The microphone is in use by another app or could not be started. Close other apps using it and try again.";
+    default:
+      return e instanceof Error ? e.message : String(e);
+  }
 }
 
 /** Nearest-neighbor downsample — fine for speech STT, keeps uploads small. */
